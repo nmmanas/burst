@@ -1,0 +1,30 @@
+# A release is a pushed tag v<BURST_VERSION>: tests, then a GitHub release with
+# burst-<version>.tar.gz (burst, cloud-init.yaml, providers/) and SHA256SUMS. Runs only on a deliberate tag, never on push or pull request.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: sudo apt-get install -y --no-install-recommends jq rsync
+      - run: bash test/test-burst.sh
+      - name: tag matches BURST_VERSION
+        run: |
+          v="$(sed -n 's/^BURST_VERSION=\([^ ]*\).*/\1/p' burst)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but burst says $v"; exit 1; }
+      - name: release with checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          tar czf "burst-$v.tar.gz" --transform "s,^,burst-$v/," burst cloud-init.yaml providers LICENSE README.md CHANGELOG.md
+          sha256sum "burst-$v.tar.gz" >SHA256SUMS
+          awk -v v="$v" '$0 ~ "^## "v"( |$)" {on=1; next} /^## / {on=0} on' CHANGELOG.md >notes.md
+          gh release create "$GITHUB_REF_NAME" "burst-$v.tar.gz" SHA256SUMS \
+            --title "burst $v" --notes-file notes.md --verify-tag

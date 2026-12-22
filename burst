@@ -1,0 +1,1074 @@
+#!/usr/bin/env bash
+# burst — run your coding agent's heavy steps (builds, test suites, ffmpeg and Python batches) on
+# throwaway servers in YOUR OWN cloud account (Hetzner Cloud and DigitalOcean built in; more as
+# provider files, see providers/README.md), then delete them.
+# https://github.com/nmmanas/burst · MIT license · Linux only for now (flock, setsid, /proc, GNU date).
+#
+#   burst run [opts] -- <command>    join a warm server with room (or create one), run in /work/<name>
+#   burst prewarm [--type T] [--with LIST] [--hold MIN]
+#                                    start (or join) a server now and install the presets, for a step
+#                                    that comes later; held up to MIN (15, max 60) minutes, then freed.
+#                                    The next `burst run` placed on it takes the hold over.
+#   burst ls                         your burst servers, with running jobs
+#   burst rm <id>                    delete one burst server now
+#   burst reap [--dry-run]           delete idle / over-cap / unknown servers (run it every 5 min:
+#                                    `burst install-reaper`)
+#   burst install-reaper             a systemd user timer (or prints a cron line) that runs `burst reap`
+#   burst retire-label OLD           after changing BURST_OWNER: delete the old label's firewall, key and
+#                                    tag on every provider (refused while a server still carries it)
+#   burst doctor                     check the setup: tools, tokens, firewall source IP, label, template,
+#                                    the reaper; read-only (creates nothing); exit 1 on any FAIL
+#   burst avail                      server types with capacity right now, live prices per location
+#   burst warm                       warm servers from local state (no API); exit 1 when none
+#   burst cost [YYYY-MM]             billed hours and money from the ledger (default: this month)
+#   burst report [YYYY-MM]           every step: where it ran, why, CPU before/during/after, cost
+#   burst --version                  the version (releases: github.com/nmmanas/burst/releases)
+#
+# run options:
+#   --type T[,T2]   server type(s), tried in order (default: BURST_TYPES, see below). Hetzner types are
+#                   written as Hetzner names (cx53, cpx42), DigitalOcean sizes as do:<slug>.
+#   --location L    location to try first (default: cheapest location with capacity; prices differ)
+#   --name N        job directory /work/N on the server (default: <dir basename>-<HHMMSS>-<rand>)
+#   --dir D         local directory uploaded to /work/N (default: none, /work/N starts empty)
+#   --get P         path under /work/N copied back into --dir (or cwd) after the run; repeatable.
+#                   Relative, no ..; comes back as plain files (no devices, owners, or symlinks
+#                   pointing outside the fetched tree)
+#   --exclude PAT   extra rsync exclude for the upload; repeatable. Always excluded: node_modules/ and
+#                   .venv/ (host-built, slower to upload than to reinstall), and secrets (SECRET_EXCLUDES:
+#                   .env*, keys and certificates, .npmrc/.pypirc/.netrc, cloud credentials, *.tfstate).
+#                   DIR/.burstignore adds patterns, one per line. A .git/config whose remote URL holds a
+#                   token is not uploaded either.
+#   --include PAT   upload a file a secret pattern would skip (e.g. --include .npmrc); repeatable
+#   --secret NAME   pass the environment variable NAME (set where burst runs) to the command; repeatable.
+#                   The value goes over ssh stdin into a RAM-only file (/dev/shm, mode 600) that is read
+#                   and deleted just before the command starts: never on a command line, in an upload,
+#                   in a log or on a disk.
+#   --with LIST     setup presets, installed once per server: node (Node 24), uv, ffmpeg, build
+#   --user          run the command as the unprivileged user `burst` (no sudo) instead of root. Presets
+#                   are still installed as root; /work/N is handed to that user. The command then cannot
+#                   read root's files, the server's ssh host key or other jobs' secrets.
+#   --keep          leave the server up when idle (the reaper still deletes it at BURST_MAX_MIN)
+#   --warm-only     use a warm server WITH ROOM only; never create one, never squeeze onto a full one.
+#                   Exits 75 when none has room: the caller then runs the step locally.
+#
+# Placement: a run picks a live burst server of an allowed type that has ROOM: running jobs under
+# max(1, cores / BURST_CORES_PER_JOB (2)) and CPU under BURST_BUSY_FULL (80) % busy over a 3 s sample;
+# the roomiest wins. If none has room it creates another (up to BURST_MAX_SERVERS, 5); at the cap, or
+# when no type has stock, it shares the least busy one and waits (up to BURST_LOAD_WAIT_S) while that
+# server's load is at its core count. Each job runs in its own /work/<name>. Picking and creating
+# happen under one flock, so two runs starting together never create two servers for one slot.
+# Deleting: Hetzner bills per started hour, so an idle Hetzner server is kept to minute
+# BURST_IDLE_AT_MIN (50) of its current hour; DigitalOcean bills per second, so an idle droplet goes
+# at once. The last job to finish deletes it, or `burst reap`. Hard cap BURST_MAX_MIN (360): reap
+# deletes a server then even with jobs, and notifies. A labelled server with no local record is
+# deleted on its second unknown reap round (never while a local job uses it), and notifies.
+# Security: every server is created from cloud-init.yaml (key-only root SSH, no forwarding, no
+# background apt) behind a provider firewall that lets in SSH from your public IPv4 only; no
+# firewall, no server; a server whose hardening check fails is not used.
+#
+# Configuration (environment, or KEY=value lines in $BURST_CONFIG_DIR/env, mode 600):
+#   HCLOUD_TOKEN        Hetzner Cloud project token (Read & Write). Optional: no token, no Hetzner.
+#   DO_TOKEN            DigitalOcean token (droplet, ssh_key, sizes, tag, firewall, account:read).
+#                       Optional: no token, no DigitalOcean. At least one of the two is needed.
+#   BURST_TYPES         default type order (default: DigitalOcean 8 vCPU sizes, then Hetzner cx53, cpx42)
+#   BURST_CONFIG_DIR    ${XDG_CONFIG_HOME:-~/.config}/burst
+#   BURST_STATE_DIR     ${XDG_STATE_HOME:-~/.local/state}/burst (pool/, jobs/, ledger.tsv, jobs.tsv,
+#                       steps.jsonl, samples/, the ssh key)
+#   BURST_CLOUD_INIT    server template (default: $BURST_CONFIG_DIR/cloud-init.yaml, else the one
+#                       next to this script)
+#   BURST_SRC_IP        the IPv4 the firewall lets in (default: your public IPv4, asked of
+#                       BURST_IP_URL, https://api.ipify.org)
+#   BURST_NOTIFY        a command run as `$BURST_NOTIFY "<title>" "<message>"` on reaped/undeletable
+#                       servers; or BURST_WEBHOOK, a URL that gets a JSON POST {title, message}.
+#                       Neither: log only.
+#   BURST_RECORD_DIR    if set, each step also appends its JSON record to $BURST_RECORD_DIR/burst.jsonl
+#                       (e.g. a CI or agent job folder, for a per-job cost footer)
+#   BURST_OWNER         name that labels this machine's servers, firewall and key (default:
+#                       m<10 hex of sha256(/etc/machine-id)>: unique per machine, names nothing about
+#                       it). burst retire-label OLD removes an old label's firewall and key.
+#   Caps: BURST_MAX_EUR_H (0.40), BURST_MAX_USD_H (0.60), BURST_MAX_SERVERS (5), BURST_MAX_MIN (360).
+#   BURST_MAX_MONTH_USD  monthly budget (default: none). This month's deleted servers (ledger) plus
+#                       what running ones have cost so far; at 80% burst notifies once, at 100% it
+#                       creates no new server (warm ones are still joined). Euros count at
+#                       BURST_EUR_USD (1.10).
+# Tests: test/test-burst.sh (stubbed APIs, ssh and rsync; creates nothing, sends nothing).
+set -uo pipefail
+BURST_VERSION=0.1.0   # bump with CHANGELOG.md; a release is the tag v<this> (release.yml checks they match)
+
+CONFIG_DIR="${BURST_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/burst}"
+ENV_FILE="${BURST_ENV_FILE:-$CONFIG_DIR/env}"
+STATE="${BURST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/burst}"
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+NOTIFY="${BURST_NOTIFY:-}"
+WEBHOOK="${BURST_WEBHOOK:-}"
+MAX_MIN="${BURST_MAX_MIN:-360}"
+IDLE_AT_MIN="${BURST_IDLE_AT_MIN:-50}"
+# DigitalOcean's 8 vCPU sizes first (per-second billing: shared $0.143, AMD/Intel $0.167, dedicated
+# c-8 $0.25 /h at the time of writing), then Hetzner CX53 (16 vCPU) and CPX42 (8 vCPU), billed per
+# started hour. Types of a provider without a token are skipped.
+DEFAULT_TYPES="${BURST_TYPES:-do:s-8vcpu-16gb,do:s-8vcpu-16gb-amd,do:s-8vcpu-16gb-intel,do:c-8,cx53,cpx42}"
+# Price caps per server hour, read by the providers (providers/*.sh):
+# shellcheck disable=SC2034
+MAX_EUR_H="${BURST_MAX_EUR_H:-0.40}"
+# shellcheck disable=SC2034
+MAX_USD_H="${BURST_MAX_USD_H:-0.60}"
+CLOUD_INIT="${BURST_CLOUD_INIT:-}"
+if [[ -z "$CLOUD_INIT" ]]; then
+  if [[ -r "$CONFIG_DIR/cloud-init.yaml" ]]; then CLOUD_INIT="$CONFIG_DIR/cloud-init.yaml"; else CLOUD_INIT="$SELF_DIR/cloud-init.yaml"; fi
+fi
+IP_URL="${BURST_IP_URL:-https://api.ipify.org}"
+SRC_IP="${BURST_SRC_IP:-}"                     # resolved on first use (src_ip), not at every start
+MAX_SERVERS="${BURST_MAX_SERVERS:-5}"
+MAX_MONTH="${BURST_MAX_MONTH_USD:-}"          # monthly budget in USD; empty = none
+EUR_USD="${BURST_EUR_USD:-1.10}"
+CORES_PER_JOB="${BURST_CORES_PER_JOB:-2}"     # 8 cores = 4 jobs before a second server
+BUSY_FULL="${BURST_BUSY_FULL:-80}"            # "full" = CPU 80%+ busy over 3 s, not load average
+SSH_WAIT_S="${BURST_SSH_WAIT_S:-240}"
+LOAD_WAIT_S="${BURST_LOAD_WAIT_S:-900}"
+# default_owner -> "m<10 hex of sha256(machine-id)>": unique per machine (two machines both called
+# ubuntu on one account never reap each other's servers) and it names nothing about the machine: no
+# hostname reaches the provider. Without a machine-id the hostname is hashed instead.
+default_owner() {
+  local mid="" f
+  for f in ${BURST_MACHINE_ID_FILE:-/etc/machine-id /var/lib/dbus/machine-id}; do
+    [[ -s "$f" ]] && { mid="$(<"$f")"; break; }
+  done
+  [[ -n "$mid" ]] || mid="host:$(hostname 2>/dev/null)"
+  echo "m$(printf '%s' "$mid" | sha256sum | cut -c1-10)"
+}
+OWNER="${BURST_OWNER:-$(default_owner)}"
+KEY_NAME="burst-$OWNER"
+KEY="$STATE/burst_key"   # ssh key for burst servers only; its public half is registered as $KEY_NAME
+TAG=burst
+
+log() { echo "$TAG: $*" >&2; logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+die() { log "ERROR: $*"; exit 2; }
+
+# notify TITLE MESSAGE — BURST_NOTIFY command, else BURST_WEBHOOK JSON POST, else the log only
+notify() {
+  if [[ -n "$NOTIFY" ]]; then "$NOTIFY" "$1" "$2" >/dev/null 2>&1 || log "notify command failed"
+  elif [[ -n "$WEBHOOK" ]]; then
+    curl -sS -m 15 -o /dev/null -H 'Content-Type: application/json' \
+      --data "$(jq -nc --arg t "$1" --arg m "$2" '{title:$t, message:$m}')" "$WEBHOOK" || log "webhook failed"
+  fi
+  log "$1: $2"
+}
+
+# src_ip -> the IPv4 the provider firewalls let in: BURST_SRC_IP, else your public address
+src_ip() {
+  [[ -n "$SRC_IP" ]] || SRC_IP="$(curl -s -4 -m 10 "$IP_URL" 2>/dev/null | tr -d '[:space:]')"
+  [[ "$SRC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log "no public IPv4 for the firewall (BURST_SRC_IP or $IP_URL)"; return 1; }
+  echo "$SRC_IP"
+}
+
+# ── providers ────────────────────────────────────────────────────────────────
+# Each cloud is one file, providers/<name>.sh, sourced here; the contract is in providers/README.md.
+# Files in $BURST_CONFIG_DIR/providers/ are loaded too, so a provider can be added without forking.
+PROVIDERS=()
+provider_register() { PROVIDERS+=("$1"); }
+for _pf in "$SELF_DIR"/providers/*.sh "$CONFIG_DIR"/providers/*.sh; do
+  # shellcheck source=/dev/null
+  [[ -r "$_pf" ]] && . "$_pf"
+done
+unset _pf
+(( ${#PROVIDERS[@]} )) || { echo "burst: no providers found in $SELF_DIR/providers" >&2; exit 2; }
+# provider_of_id ID / provider_of_type TYPE -> the provider that owns it (first match), or fail
+provider_of_id()   { local p; for p in "${PROVIDERS[@]}"; do "${p}_owns_id" "$1" && { echo "$p"; return 0; }; done; return 1; }
+provider_of_type() { local p; for p in "${PROVIDERS[@]}"; do "${p}_owns_type" "$1" && { echo "$p"; return 0; }; done; return 1; }
+provider_tokens()  { local p; for p in "${PROVIDERS[@]}"; do "${p}_tokens"; done | tr '\n' ' '; }
+any_provider()     { local p; for p in "${PROVIDERS[@]}"; do "${p}_enabled" && return 0; done; return 1; }
+per_second()       { local p; p="$(provider_of_id "$1")" && [[ "$("${p}_billing")" == second ]]; }
+currency_of()      { local p; p="$(provider_of_id "$1")" && "${p}_currency" || echo EUR; }
+cur()              { [[ "$(currency_of "$1")" == USD ]] && echo '$' || echo '€'; }
+
+# load_token — tokens and settings from the environment, else from $ENV_FILE (KEY=value lines; only
+# the keys burst knows are read, and the file is never sourced as shell)
+load_token() {
+  if [[ -r "$ENV_FILE" ]]; then
+    local k v keys
+    keys=" BURST_NOTIFY BURST_WEBHOOK BURST_TYPES BURST_SRC_IP BURST_MAX_MONTH_USD BURST_OWNER $(provider_tokens)"
+    while IFS='=' read -r k v; do
+      [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ && "$keys" == *" $k "* ]] || continue
+      v="${v%\"}"; v="${v#\"}"; [[ -n "${!k:-}" ]] || printf -v "$k" '%s' "$v"
+    done < "$ENV_FILE"
+    NOTIFY="${BURST_NOTIFY:-$NOTIFY}"; WEBHOOK="${BURST_WEBHOOK:-$WEBHOOK}"
+    SRC_IP="${BURST_SRC_IP:-$SRC_IP}"; DEFAULT_TYPES="${BURST_TYPES:-$DEFAULT_TYPES}"
+    MAX_MONTH="${BURST_MAX_MONTH_USD:-$MAX_MONTH}"
+    [[ -n "${BURST_OWNER:-}" ]] && { OWNER="$BURST_OWNER"; KEY_NAME="burst-$OWNER"; }
+  fi
+  [[ "$OWNER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] \
+    || die "BURST_OWNER '$OWNER' must be 1-63 of [A-Za-z0-9._-] (it labels servers, a firewall, a tag and a key)"
+  any_provider \
+    || die "no provider token: set one of $(provider_tokens)(environment or $ENV_FILE)"
+}
+
+init_state() {
+  mkdir -p "$STATE/pool" "$STATE/jobs"; chmod 700 "$STATE"
+}
+
+LOCK_FD=""
+lock() {
+  exec {LOCK_FD}>"$STATE/lock"
+  flock -w 600 "$LOCK_FD" || die "could not take $STATE/lock in 600 s"
+}
+unlock() { [[ -n "$LOCK_FD" ]] && { flock -u "$LOCK_FD"; exec {LOCK_FD}>&-; LOCK_FD=""; }; }
+
+ensure_key() {  # our ssh key; each provider registers it on first create
+  [[ -f "$KEY" ]] || ssh-keygen -q -t ed25519 -N '' -C "$KEY_NAME" -f "$KEY" || die "ssh-keygen failed"
+}
+
+ssh_opts() {  # $1 = server id. A server whose host key burst made (hostkeys/<id>.pub) is checked
+  # strictly against it; only servers created before host-key pinning fall back to accept-new.
+  local hk=accept-new; [[ -f "$STATE/hostkeys/$1.pub" ]] && hk=yes
+  echo "-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8" \
+       "-o StrictHostKeyChecking=$hk -o UserKnownHostsFile=$STATE/known_hosts.$1" \
+       "-o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+}
+
+# list_servers — this label's servers on every enabled provider, in Hetzner's shape with string ids,
+# plus .ok.<provider> = whether that provider's list answered. Callers MUST honour .ok (can_judge): a
+# failed list means "unknown", not "none" (a single 401 during a token swap once made reap drop a
+# live droplet's record and delete it as unknown on the next round). Fails only when every enabled
+# provider failed.
+list_servers() {
+  local p out all='[]' ok='{}' any=0 tried=0
+  for p in "${PROVIDERS[@]}"; do
+    "${p}_enabled" || continue
+    tried=1
+    if out="$("${p}_list")"; then
+      all="$(jq -c --argjson a "$all" --argjson b "$out" -n '$a + $b')"; ok="$(jq -c --arg p "$p" '.[$p] = true' <<<"$ok")"; any=1
+    else
+      log "$("${p}_name") server list failed: $out"; ok="$(jq -c --arg p "$p" '.[$p] = false' <<<"$ok")"
+    fi
+  done
+  (( tried == 0 || any )) || { echo "every provider's server list failed"; return 1; }
+  jq -nc --argjson s "$all" --argjson ok "$ok" '{ok: $ok, servers: $s}'
+}
+
+# listed_or_unknown ID LIST_JSON -> 0 if the list can speak for ID (Hetzner always; DigitalOcean only
+# when its list answered). Callers drop or replace a record only when this holds.
+can_judge() { local p; p="$(provider_of_id "$1")" && [[ "$(jq -r --arg p "$p" '.ok[$p] // false' <<<"$2")" == true ]]; }
+
+# ── pool bookkeeping (call with the lock held) ───────────────────────────────
+proc_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+
+# live_jobs SID -> count of running jobs on SID; removes job files whose process is gone
+live_jobs() {
+  local f pid st sid n=0
+  for f in "$STATE"/jobs/*; do
+    [[ -f "$f" ]] || continue
+    read -r pid st sid <"$f"
+    if [[ -z "$pid" || "$(proc_start "$pid")" != "$st" ]]; then rm -f "$f"; continue; fi
+    [[ "$sid" == "$1" ]] && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+age_min() { echo $(( ($(date +%s) - $1) / 60 )); }        # $1 = created epoch
+# idle_due CREATED SID — may an idle server go now? Billed per hour: in the last minutes of a paid
+# hour. Billed per second: always.
+idle_due() { per_second "${2:-}" && return 0; (( $(age_min "$1") % 60 >= IDLE_AT_MIN )); }
+
+# forget_server SID CREATED TYPE LOC PRICE — delete it, write its ledger row, drop the pool file
+forget_server() {
+  local sid="$1" created="$2" type="$3" loc="$4" price="$5" now mins hours cost ccy
+  [[ -f "$STATE/pool/$sid" ]] && fetch_samples "$sid" "$(awk '{print $2}' "$STATE/pool/$sid")"
+  delete_server "$sid" || return 1
+  now="$(date +%s)"; mins=$(( (now - created + 59) / 60 ))
+  ccy="$(currency_of "$sid")"
+  if per_second "$sid"; then       # per second, at least 60 s
+    hours="$(awk -v s=$(( now - created )) 'BEGIN{if (s < 60) s = 60; printf "%.4f", s/3600}')"
+  else                             # per started hour, at least one
+    hours=$(( (now - created + 3599) / 3600 )); (( hours >= 1 )) || hours=1
+  fi
+  cost="$(awk -v h="$hours" -v p="$price" 'BEGIN{printf "%.4f", h*p}')"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d "@$created" +%FT%TZ)" "$(date -u -d "@$now" +%FT%TZ)" \
+    "$sid" "$type" "$loc" "$mins" "$hours" "$cost" "$ccy" >>"$STATE/ledger.tsv"
+  rm -f "$STATE/pool/$sid"
+  log "server $sid: up ${mins} min, billed ${hours} h × $(cur "$sid")$price = $(cur "$sid")$cost net"
+}
+
+delete_server() {  # $1 = id
+  local body
+  local p; p="$(provider_of_id "$1")" || { log "server $1: no provider owns this id"; return 1; }
+  body="$("${p}_delete" "$1")" \
+    && { log "deleted server $1"; rm -f "$STATE/known_hosts.$1" "$STATE/hostkeys/$1.pub"; return 0; }
+  log "DELETE server $1 FAILED: $body"; return 1
+}
+
+# ── run ──────────────────────────────────────────────────────────────────────
+PREWARM=0; HOLD_MIN=0
+# Why a step went where it did (burst report): REASON is set where the placement is
+# decided, SKIPS collects types/sizes passed over, FULL_NOTES the servers that were full.
+REASON=""; PICK_NOTE=""; PICK_FULL=0; LOCAL_BUSY=""; WAIT_S=0; SETUP_S=0; declare -a SKIPS=() FULL_NOTES=()
+skip() { SKIPS+=("$*"); log "$*"; }
+notes_of() { local -n a="$1"; (( ${#a[@]} )) || return 0; local IFS=';'; echo "; skipped: ${a[*]}"; }
+# local_busy -> this box's CPU busy % over 1 s: was offloading needed?
+local_busy() {
+  local a b c d e f g h t1 i1 t2 i2
+  read -r _ a b c d e f g h _ </proc/stat; t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e)); sleep 1
+  read -r _ a b c d e f g h _ </proc/stat; t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
+  echo $(( t2 > t1 ? 100 * ((t2 - t1) - (i2 - i1)) / (t2 - t1) : 0 ))
+}
+
+# take_hold SID — a real step has arrived on SID: end one prewarm hold there (call with the lock held)
+take_hold() {
+  local f pid st sid
+  for f in "$STATE"/jobs/hold-*; do
+    [[ -f "$f" ]] || continue
+    read -r pid st sid <"$f"
+    [[ "$sid" == "$1" ]] || continue
+    [[ -n "$pid" && "$(proc_start "$pid")" == "$st" ]] && kill "$pid" 2>/dev/null
+    rm -f "$f"; log "took over prewarm hold ${f##*/} on $1"
+    return 0
+  done
+}
+
+SID=""; SIP=""; STYPE=""; SLOC=""; PRICE=0; CREATED=0; KEEP=0; T0=0; NAME=""; CMD_STR=""; RC=1
+
+# make_user_data — UD = the cloud-init template plus a host key burst generated here, HOSTPUB = its
+# public half. The server then never makes its own host key, so the first ssh checks a key we already
+# know (StrictHostKeyChecking=yes) instead of trusting whatever answers (accept-new). The private half
+# exists only in the provider's user data and on the server, never on this disk after create.
+UD=""; HOSTPUB=""
+make_user_data() {
+  [[ -n "$UD" ]] && return 0
+  local d; d="$(mktemp -d "$STATE/hk.XXXXXX")" || die "mktemp failed"
+  ssh-keygen -q -t ed25519 -N '' -C burst-host -f "$d/k" || { rm -rf "$d"; die "host key ssh-keygen failed"; }
+  HOSTPUB="$(awk '{print $1, $2}' "$d/k.pub")"
+  UD="$(cat "$CLOUD_INIT")
+# appended by burst: this server's host key (pinned on the client)
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+$(sed 's/^/    /' "$d/k")
+  ed25519_public: $HOSTPUB"
+  rm -rf "$d"
+}
+# pin_host SID IP — record the server's host key for strict checking (after a create)
+pin_host() {
+  mkdir -p "$STATE/hostkeys"
+  echo "$HOSTPUB" >"$STATE/hostkeys/$1.pub"
+  echo "$2 $HOSTPUB" >"$STATE/known_hosts.$1"
+}
+
+# try_type TYPE [LOC] — create a server of TYPE on the provider that owns it (LOC tried first).
+# Returns 1 when it could not place one; the provider dies on an unknown type or one over its price cap.
+try_type() {
+  [[ -r "$CLOUD_INIT" ]] || die "cloud-init template $CLOUD_INIT missing (set BURST_CLOUD_INIT, or keep cloud-init.yaml next to burst)"
+  grep -qE '^(ssh_keys|ssh_genkeytypes|ssh_deletekeys):' "$CLOUD_INIT" \
+    && die "cloud-init template $CLOUD_INIT sets ssh_keys/ssh_genkeytypes/ssh_deletekeys; burst adds those itself (host-key pinning)"
+  make_user_data
+  local p; p="$(provider_of_type "$1")" || { skip "$1: no provider for this type"; return 1; }
+  "${p}_enabled" || { log "$1: no $("${p}_name") token; skipped"; SKIPS+=("$p: no token"); return 1; }
+  "${p}_create" "$1" "$2"
+}
+
+# server_load SID IP -> "busy% cores": CPU busy over a 3 s /proc/stat sample (iowait counts as idle).
+# Load average was the first measure; it lags a minute behind and counts processes waiting on disk or
+# network, so a server mid-`npm ci` looked full while its CPUs idled. "0 0" = no answer (still booting).
+BUSY_CMD='read -r _ a b c d e f g h _ < /proc/stat; t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e)); sleep 3
+read -r _ a b c d e f g h _ < /proc/stat; t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e)); dt=$((t2-t1))
+[ "$dt" -gt 0 ] || dt=1; echo $(( 100 * (dt - (i2 - i1)) / dt )) $(nproc)'
+# The CPU/memory sampler and the SSH hardening come from the cloud-init template (burst/cloud-init.yaml);
+# HARDEN_CHECK confirms both on the server after cloud-init finished, and starts the sampler if it stopped.
+# `fetch_samples` copies /var/lib/burst/samples.tsv to $STATE/samples/<id>.tsv after each step and before deletion.
+HARDEN_CHECK='test -e /var/lib/burst/hardened && sshd -T 2>/dev/null | grep -qx "passwordauthentication no" && { systemctl is-active -q burst-sampler || systemctl start burst-sampler; }'
+HARDEN_DIAG='cloud-init status --long 2>&1 | head -6; echo "user-data seen: $(cloud-init query userdata 2>&1 | head -c 300 | tr "\n" "|")"; echo "markers: $(ls /var/lib/burst 2>&1 | tr "\n" " ")"; sshd -T 2>&1 | grep -E "^(passwordauthentication|permitrootlogin) "; ls /etc/ssh/sshd_config.d/; tail -n 15 /var/log/cloud-init-output.log 2>&1'
+
+# fetch_samples SID IP — copy the server's samples (best effort, 20 s)
+fetch_samples() {
+  [[ -n "$2" && "$2" != "-" ]] || return 0
+  mkdir -p "$STATE/samples"
+  timeout 20 rsync -az -e "ssh $(ssh_opts "$1") -o ConnectTimeout=5" "root@$2:/var/lib/burst/samples.tsv" \
+    "$STATE/samples/$1.tsv" 2>/dev/null || true
+}
+
+server_load() {
+  local -a s; read -r -a s <<<"ssh $(ssh_opts "$1") -o ConnectTimeout=5"
+  local out; out="$("${s[@]}" "root@$2" "$BUSY_CMD" 2>/dev/null)"
+  [[ "$out" =~ ^[0-9]+\ [0-9]+$ ]] && echo "$out" || echo "0 0"
+}
+
+# attach TYPES servers_json CAN_CREATE — pick a pooled server of an allowed type that the API still
+# lists. A server has ROOM when its running jobs are under max(1, cores / BURST_CORES_PER_JOB) and its
+# CPU is under BURST_BUSY_FULL % busy. The job cap matters too: a job that just started has not
+# loaded the CPU yet, so CPU alone would pile every new job onto one server. Roomiest (fewest jobs,
+# then least busy) wins.
+# With no server with room: return 1 if CAN_CREATE is 1 (the caller makes another server) or 2
+# (--warm-only: the caller runs locally), else (0) take the least busy one and let the gate wait.
+attach() {
+  local f id ip type loc price created keep cores jobs la lc slots best="" best_key="" full="" full_key key best_note="" full_note=""
+  for f in "$STATE"/pool/*; do
+    [[ -f "$f" ]] || continue
+    read -r id ip type loc price created keep hard <"$f"
+    [[ "$hard" == h ]] || { log "server $id predates the template (no h mark); not joining it"; continue; }
+    can_judge "$id" "$2" || { log "server $id: its provider's list did not answer; not joining it this time"; continue; }
+    jq -e --arg i "$id" '.servers[] | select(.id==$i and .status!="deleting")' <<<"$2" >/dev/null \
+      || { rm -f "$f"; continue; }
+    [[ "$1" == "*" || ",$1," == *",$type,"* ]] || continue
+    (( $(age_min "$created") < MAX_MIN - 60 )) || continue
+    cores="$(jq -r --arg i "$id" '.servers[] | select(.id==$i) | .server_type.cores // 0' <<<"$2")"
+    jobs="$(live_jobs "$id")"
+    read -r la lc <<<"$(server_load "$id" "$ip")"
+    (( lc > 0 )) && cores="$lc"
+    slots=$(( cores / CORES_PER_JOB )); (( slots >= 1 )) || slots=1
+    key="$(printf '%04d %03d' "$jobs" "$la")"
+    if (( jobs < slots && la < BUSY_FULL )); then
+      [[ -z "$best" || "$key" < "$best_key" ]] && { best="$f"; best_key="$key"; best_note="$jobs of $slots jobs, CPU $la%"; }
+    else
+      log "server $id is full: $jobs job(s) of $slots, CPU $la% busy on $cores cores"
+      FULL_NOTES+=("$id full: $jobs of $slots jobs, CPU $la%")
+      [[ -z "$full" || "$key" < "$full_key" ]] && { full="$f"; full_key="$key"; full_note="$jobs of $slots jobs, CPU $la%"; }
+    fi
+  done
+  PICK_FULL=0
+  [[ -z "$best" && -n "$full" && "$3" == 0 ]] && { best="$full"; best_note="$full_note"; PICK_FULL=1; }
+  [[ -n "$best" ]] || return 1
+  PICK_NOTE="$best_note"
+  read -r id ip type loc price created keep _ <"$best"
+  SID="$id"; SIP="$ip"; STYPE="$type"; SLOC="$loc"; PRICE="$price"; CREATED="$created"
+  return 0
+}
+
+# record_step END — one JSON line per step in $STATE/steps.jsonl and, if BURST_RECORD_DIR is set, in
+# $BURST_RECORD_DIR/burst.jsonl too (a CI or agent job folder: a per-job cost footer), job = its name.
+# DigitalOcean bills per second, so a step's cost is its own seconds (60 s minimum) × price; a
+# Hetzner step runs inside a paid hour shared with other steps, so it has no cost of its own.
+record_step() {
+  local d="${BURST_RECORD_DIR:-}" secs=$(( $1 - T0 )) cost=null ccy billing=per-hour provider line job="" pv
+  [[ -n "$d" ]] && job="$(basename "$d")"
+  pv="$(provider_of_id "$SID")"; provider="$("${pv}_name")"; ccy="$("${pv}_currency")"
+  if per_second "$SID"; then
+    billing=per-second
+    cost="$(awk -v s="$secs" -v p="$PRICE" 'BEGIN{if (s < 60) s = 60; printf "%.4f", s/3600*p}')"
+  fi
+  line="$(jq -nc --arg step "$NAME" --arg provider "$provider" --arg type "${STYPE#do:}" --arg region "$SLOC" \
+    --arg server "$SID" --arg start "$(date -u -d "@$T0" +%FT%TZ)" --arg end "$(date -u -d "@$1" +%FT%TZ)" \
+    --argjson secs "$secs" --argjson price "${PRICE:-0}" --arg currency "$ccy" --arg billing "$billing" \
+    --argjson cost "$cost" --argjson exit "$RC" --arg cmd "${CMD_STR:0:100}" --argjson hold "${HOLD_MIN:-0}" \
+    --arg job "$job" --arg reason "$REASON" --arg lb "$LOCAL_BUSY" --argjson wait "${WAIT_S:-0}" \
+    --argjson setup "${SETUP_S:-0}" --argjson t0 "$T0" --argjson t1 "$1" \
+    '{step:$step, provider:$provider, type:$type, region:$region, server:$server, start:$start, end:$end,
+      secs:$secs, price:$price, currency:$currency, billing:$billing, cost:$cost, exit:$exit, cmd:$cmd,
+      job:$job, reason:$reason, local_busy:($lb | tonumber? // null), wait_s:$wait, setup_s:$setup,
+      t0:$t0, t1:$t1}
+     + (if $hold > 0 then {prewarm:true, hold_min:$hold} else {} end)')" || return 0
+  # The central log (burst report) gets every step; BURST_RECORD_DIR, if set, gets its own copy.
+  echo "$line" >>"$STATE/steps.jsonl"
+  [[ -n "$d" && -d "$d" && -w "$d" ]] && echo "$line" >>"$d/burst.jsonl" 2>/dev/null
+  return 0
+}
+
+# Never uploaded (secrets): env files, keys and certificates, package-registry and cloud credentials,
+# Terraform state. --include PAT puts one back for a run (rsync: the first matching rule wins).
+SECRET_EXCLUDES=('.env*' '.dev.vars*' '*.pem' '*.key' '*.p12' '*.pfx' '*.keystore' '*.jks'
+  'id_rsa*' 'id_dsa*' 'id_ecdsa*' 'id_ed25519*' '.ssh/' '.gnupg/' '.aws/' '.azure/' '.kube/' '.docker/'
+  '.npmrc' '.yarnrc.yml' '.pypirc' '.netrc' '.git-credentials' 'credentials*.json' 'service-account*.json'
+  '*.tfstate' '*.tfstate.*' '.terraform/')
+# upload_filters DIR -> UPLOAD_EXTRA: DIR/.burstignore (rsync exclude patterns, one per line) and, when
+# DIR/.git/config has a remote URL with a password or token in it, an exclude for that file plus a warning.
+UPLOAD_EXTRA=()
+upload_filters() {
+  UPLOAD_EXTRA=()
+  [[ -f "$1/.burstignore" ]] && UPLOAD_EXTRA+=(--exclude-from="$1/.burstignore")
+  if [[ -f "$1/.git/config" ]] && grep -qE '://[^/@[:space:]]+@' "$1/.git/config"; then
+    UPLOAD_EXTRA+=(--exclude /.git/config)
+    log "warning: $1/.git/config has credentials in a remote URL; not uploading .git/config (git on the server will not see this repo)"
+  fi
+  return 0
+}
+
+# While a step runs, $STATE/running/<name>.json says what it is doing (phase: ssh, setup, queued,
+# upload, running, fetch), so a dashboard can show a live server's real situation; finish removes it.
+# A background loop copies the server's CPU samples every BURST_SAMPLE_EVERY s (20; 0 = only at the
+# end), so the curve grows while the step runs instead of appearing afterwards.
+SAMPLE_EVERY="${BURST_SAMPLE_EVERY:-20}"; SAMPLER_PID=""
+note_phase() {
+  local f="$STATE/running/$NAME.json" job=""
+  [[ -n "${BURST_RECORD_DIR:-}" ]] && job="$(basename "$BURST_RECORD_DIR")"
+  mkdir -p "$STATE/running"
+  jq -nc --arg step "$NAME" --arg server "$SID" --arg type "${STYPE#do:}" --arg region "$SLOC" \
+    --arg phase "$1" --arg cmd "${CMD_STR:0:100}" --arg job "$job" --arg reason "$REASON" \
+    --argjson t0 "$T0" --argjson since "$(date +%s)" --argjson pid "$$" --arg pst "$(proc_start $$)" \
+    --argjson prewarm "$PREWARM" \
+    '{step:$step, server:$server, type:$type, region:$region, phase:$phase, phase_since:$since, t0:$t0,
+      cmd:$cmd, job:$job, reason:$reason, prewarm:($prewarm == 1), pid:$pid, pid_start:$pst}' \
+    >"$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+  return 0
+}
+start_sampler() {
+  (( SAMPLE_EVERY > 0 )) || return 0
+  ( while kill -0 $$ 2>/dev/null; do sleep "$SAMPLE_EVERY"; fetch_samples "$SID" "$SIP"; done ) </dev/null >/dev/null 2>&1 &
+  SAMPLER_PID=$!
+}
+
+finish() {
+  local t1 mins
+  [[ -n "$NAME" ]] || return
+  [[ -n "$SAMPLER_PID" ]] && kill "$SAMPLER_PID" 2>/dev/null
+  rm -f "$STATE/running/$NAME.json"
+  t1="$(date +%s)"; mins=$(( (t1 - T0 + 59) / 60 ))
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d "@$T0" +%FT%TZ)" "$(date -u -d "@$t1" +%FT%TZ)" \
+    "$SID" "$STYPE" "$NAME" "$mins" "$RC" >>"$STATE/jobs.tsv"
+  log "job $NAME done: exit $RC, ${mins} min"
+  record_step "$t1"
+  fetch_samples "$SID" "$SIP"
+  lock
+  rm -f "$STATE/jobs/$NAME"
+  local live keep=0
+  live="$(live_jobs "$SID")"
+  [[ -f "$STATE/pool/$SID" ]] && keep="$(awk '{print $7}' "$STATE/pool/$SID")"
+  if (( live > 0 )); then
+    log "server $SID stays up: $live other job(s) running"
+  elif (( KEEP || keep )); then
+    log "kept server $SID ($SIP); the reaper deletes it after ${MAX_MIN} min. burst rm $SID to delete now"
+  elif idle_due "$CREATED" "$SID"; then
+    forget_server "$SID" "$CREATED" "$STYPE" "$SLOC" "$PRICE" || notify "burst: server $SID not deleted" \
+      "burst could not delete server $SID ($STYPE). burst reap retries; check with: burst ls"
+  else
+    log "server $SID stays warm for the paid hour: idle delete at minute $IDLE_AT_MIN (now $(( $(age_min "$CREATED") % 60 )))"
+  fi
+  unlock
+}
+
+# Presets that come from outside Ubuntu are pinned, not piped from a URL into a root shell:
+# - node: NodeSource's apt repo, its signing key checked against a fixed fingerprint; apt then
+#   verifies every package. NODE_MAJOR picks the line.
+# - uv: a fixed release tarball, its sha256 checked before it is unpacked.
+# Bumping uv: set UV_VERSION and both sums from the release's uv-<arch>-unknown-linux-gnu.tar.gz.sha256
+# files (and check one against the tarball itself).
+NODE_MAJOR=24
+NODESOURCE_FPR=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
+UV_VERSION=0.13.10
+UV_SHA256_X86_64=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+UV_SHA256_AARCH64=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
+NODE_SETUP="install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource.asc
+fpr=\$(gpg --show-keys --with-colons /tmp/nodesource.asc 2>/dev/null | awk -F: '/^fpr/{print \$10; exit}')
+[ \"\$fpr\" = $NODESOURCE_FPR ] || { echo \"NodeSource signing key \$fpr is not the pinned $NODESOURCE_FPR; not installing node\" >&2; exit 1; }
+gpg --dearmor </tmp/nodesource.asc >/etc/apt/keyrings/nodesource.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main' >/etc/apt/sources.list.d/nodesource.list
+apt-get -qq update >/dev/null; apt-get -qq install -y nodejs >/dev/null"
+UV_SETUP="a=\$(uname -m); case \$a in x86_64) sum=$UV_SHA256_X86_64 ;; aarch64) sum=$UV_SHA256_AARCH64 ;; *) echo \"uv preset: no pinned build for \$a\" >&2; exit 1 ;; esac
+curl -fsSL -o /tmp/uv.tgz https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-\$a-unknown-linux-gnu.tar.gz
+echo \"\$sum  /tmp/uv.tgz\" | sha256sum -c --quiet || { echo 'uv download does not match the pinned sha256; not installing uv' >&2; exit 1; }
+tar xzf /tmp/uv.tgz -C /usr/local/bin --strip-components=1 uv-\$a-unknown-linux-gnu/uv uv-\$a-unknown-linux-gnu/uvx"
+
+cmd_run() {
+  local as_user=0 warm_only=0 types_set=0 types="$DEFAULT_TYPES" loc="" dir="" with="" p; local -a gets=() includes=() secrets=() excludes=(--exclude node_modules/ --exclude .venv/)
+  for p in "${SECRET_EXCLUDES[@]}"; do excludes+=(--exclude "$p"); done
+  while (( $# )); do
+    case "$1" in
+      --type) types="$2"; types_set=1; shift 2 ;;
+      --location) loc="$2"; shift 2 ;;
+      --name) NAME="$2"; shift 2 ;;
+      --dir) dir="$2"; shift 2 ;;
+      --get) gets+=("$2"); shift 2 ;;
+      --exclude) excludes+=(--exclude "$2"); shift 2 ;;
+      --include) includes+=(--include "$2"); shift 2 ;;
+      --secret) secrets+=("$2"); shift 2 ;;
+      --with) with="$2"; shift 2 ;;
+      --keep) KEEP=1; shift ;;
+      --user) as_user=1; shift ;;
+      --warm-only) warm_only=1; shift ;;
+      --hold) HOLD_MIN="$2"; shift 2 ;;
+      --) shift; break ;;
+      *) die "unknown option $1 (put the command after --)" ;;
+    esac
+  done
+  if (( PREWARM )); then
+    (( $# == 0 )) || die "prewarm takes no command"
+    [[ "$HOLD_MIN" =~ ^[0-9]+$ ]] && (( HOLD_MIN >= 1 && HOLD_MIN <= 60 )) || die "--hold is 1-60 minutes"
+    CMD_STR="(prewarm, hold ${HOLD_MIN} min)"
+  else
+    (( HOLD_MIN == 0 )) || die "--hold is for burst prewarm"
+    (( $# )) || die "no command (burst run [opts] -- <command>)"
+    CMD_STR="$*"
+  fi
+  [[ -z "$dir" || -d "$dir" ]] || die "--dir $dir is not a directory"
+  local sn
+  for sn in "${secrets[@]}"; do
+    [[ "$sn" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--secret $sn: give the NAME of an environment variable"
+    [[ " $(provider_tokens) " == *" $sn "* || "$sn" == BURST_* ]] && die "--secret $sn: burst's own tokens and settings never leave this machine"
+    [[ -n "$(printenv "$sn")" ]] || die "--secret $sn: $sn is not set (or empty) in burst's environment"
+  done
+  (( PREWARM && ${#secrets[@]} )) && die "--secret is for burst run"
+  (( PREWARM && as_user )) && die "--user is for burst run"
+  local g
+  for g in "${gets[@]}"; do   # a fetched path stays inside the job dir: no /abs, no .. component
+    [[ -n "$g" && "$g" != /* && "/$g/" != */../* ]] || die "--get $g: give a relative path inside the job dir (no leading /, no ..)"
+  done
+  local preset
+  for preset in ${with//,/ }; do
+    case "$preset" in node|uv|ffmpeg|build) ;; *) die "unknown --with preset $preset" ;; esac
+  done
+  local base; base="$(basename "${dir:-job}")"
+  [[ -n "$NAME" ]] || NAME="${base//[^A-Za-z0-9._-]/_}-$(date +%H%M%S)-$RANDOM"
+  [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ && "$NAME" != .* ]] || die "--name must be [A-Za-z0-9._-]+, not starting with a dot"
+
+  load_token
+  init_state
+  local body n t job_name="$NAME"
+  NAME=""   # finish() is a no-op until the job is registered
+  lock
+  ensure_key   # under the lock: two first runs would both ssh-keygen and register (test 8d)
+  [[ ! -f "$STATE/jobs/$job_name" ]] || { unlock; die "a job named $job_name is already running"; }
+  body="$(list_servers)" || { unlock; die "server list failed: $body"; }
+  # Creating, attaching and reaping all happen under the one lock, so two runs that start
+  # together never both create: the second sees the first one's pool file.
+  n="$(jq '.servers | length' <<<"$body")"
+  local can_create=0; (( n < MAX_SERVERS && ! warm_only )) && can_create=1
+  (( warm_only && ! types_set )) && types="*"
+  local mode="$can_create"; (( warm_only )) && mode=2
+  LOCAL_BUSY="$(local_busy)"
+  if attach "$types" "$body" "$mode"; then
+    log "attached to server $SID $STYPE in $SLOC ($(live_jobs "$SID") job(s) running, $(age_min "$CREATED") min old)"
+    if (( PICK_FULL )); then REASON="shared busy $SID ($PICK_NOTE): at the cap of $MAX_SERVERS servers"
+    else REASON="joined $SID ($PICK_NOTE)"; fi
+  else
+    (( warm_only )) && { unlock; log "no warm burst server with room; run the step locally"; exit 75; }
+    (( can_create )) || { unlock; die "$n burst servers already up (cap $MAX_SERVERS), none usable for $types; see burst ls"; }
+    if ! budget_gate; then
+      attach "$types" "$body" 0 && { log "monthly budget reached; sharing server $SID"
+        REASON="shared busy $SID ($PICK_NOTE): monthly budget reached"; } \
+        || { unlock; die "monthly budget reached (BURST_MAX_MONTH_USD=$MAX_MONTH) and no warm server to share; see burst cost"; }
+    else
+      for t in ${types//,/ }; do try_type "$t" "$loc" && break; done
+    fi
+    if [[ -n "$REASON" ]]; then :   # shared under the budget cap
+    elif [[ -z "$SID" ]]; then
+      attach "$types" "$body" 0 && { log "no new server possible; sharing busy server $SID"
+        REASON="shared busy $SID ($PICK_NOTE): no new server possible$(notes_of SKIPS)"; } \
+        || { unlock; die "no server created (tried ${types//,/, }); see burst avail"; }
+    else
+      echo "$SID $SIP $STYPE $SLOC $PRICE $CREATED $KEEP h" >"$STATE/pool/$SID"   # h: built from the template
+      pin_host "$SID" "$SIP"
+      log "created server $SID $STYPE in $SLOC at $SIP ($(cur "$SID")$PRICE/h net)"
+      REASON="new server: $( (( ${#FULL_NOTES[@]} )) && { local IFS=';'; echo "${FULL_NOTES[*]}"; } || echo "none running with room")$(notes_of SKIPS)"
+    fi
+  fi
+  (( KEEP )) && awk '{$7 = 1; print}' "$STATE/pool/$SID" >"$STATE/pool/$SID.k" && mv "$STATE/pool/$SID.k" "$STATE/pool/$SID"
+  NAME="$job_name"; T0="$(date +%s)"
+  echo "$$ $(proc_start $$) $SID" >"$STATE/jobs/$NAME"
+  note_phase ssh
+  (( PREWARM )) || take_hold "$SID"
+  trap finish EXIT
+  trap 'log "interrupted"; RC=130; exit 130' INT TERM HUP
+  unlock
+
+  local -a SSH; read -r -a SSH <<<"ssh $(ssh_opts "$SID")"
+  local waited=0
+  until "${SSH[@]}" "root@$SIP" true 2>/dev/null; do
+    if (( waited >= SSH_WAIT_S )); then
+      local why; why="$("${SSH[@]}" "root@$SIP" true 2>&1)"   # not a pipe: pipefail would hide grep's match
+      if grep -qiE 'host key verification failed|identification has changed' <<<"$why"; then
+        log "server $SID answered with a host key that is not the one burst made for it; not using it (burst rm $SID)"
+        RC=4; return 4
+      fi
+      log "ssh not up after ${SSH_WAIT_S}s"; RC=3; return 3
+    fi
+    sleep 5; waited=$((waited + 5))
+  done
+
+  start_sampler
+  note_phase setup
+  # Setup is shared: serialised by a lock on the server, each preset installed once (marker files).
+  local setup='set -e; cloud-init status --wait >/dev/null 2>&1 || true; mkdir -p /work /var/lib/burst
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+need() { [ -e /var/lib/burst/$1 ] && return 1; return 0; }
+pk=""; need base && pk="rsync"'
+  [[ ",$with," == *,ffmpeg,* ]] && setup+='; need ffmpeg && pk="$pk ffmpeg"'
+  [[ ",$with," == *,build,* ]] && setup+='; need build && pk="$pk build-essential"'
+  setup+='; if [ -n "$pk" ]; then apt-get -qq update >/dev/null; apt-get -qq install -y $pk >/dev/null; fi'
+  setup+='; touch /var/lib/burst/base'
+  [[ ",$with," == *,ffmpeg,* ]] && setup+='; touch /var/lib/burst/ffmpeg'
+  [[ ",$with," == *,build,* ]] && setup+='; touch /var/lib/burst/build'
+  [[ ",$with," == *,node,* ]] && setup+="; if need node; then $NODE_SETUP; touch /var/lib/burst/node; fi; echo \"node \$(node -v)\""
+  [[ ",$with," == *,uv,* ]] && setup+="; if need uv; then $UV_SETUP; touch /var/lib/burst/uv; fi; uv --version"
+  "${SSH[@]}" "root@$SIP" "flock /var/lock/burst-setup bash -c $(printf '%q' "$setup")" || { log "setup failed"; RC=4; return 4; }
+  # The CPU/memory sampler (once per server): burst report's "cpu during" and the samples/ files.
+  "${SSH[@]}" "root@$SIP" "$HARDEN_CHECK" \
+    || { log "server $SID is not hardened (cloud-init template did not apply); not using it"
+         # The evidence, so the cause is read from the server, not guessed (CONVENTIONS: diagnose from evidence).
+         "${SSH[@]}" "root@$SIP" "$HARDEN_DIAG" 2>&1 | sed "s/^/burst:   $SID: /" >&2
+         RC=4; return 4; }
+  SETUP_S=$(( $(date +%s) - T0 ))
+
+  if (( PREWARM )); then
+    # Hold the server: a detached sleep registered as a job keeps it from counting as idle until a
+    # real step takes the hold over (take_hold) or the hold runs out. A hold that runs out only
+    # frees the server: DigitalOcean deletes it at once (the held minutes are billed), Hetzner
+    # keeps it to minute 50 of its paid hour as usual.
+    local hname="hold-$NAME" hpid
+    setsid sleep $(( HOLD_MIN * 60 )) </dev/null >/dev/null 2>&1 & hpid=$!
+    lock; echo "$hpid $(proc_start "$hpid") $SID" >"$STATE/jobs/$hname"; unlock
+    log "prewarmed server $SID $STYPE in $SLOC; held for up to ${HOLD_MIN} min ($hname)"
+    RC=0; return 0
+  fi
+
+  # Capacity gate: wait while the 1-min load is at the core count.
+  local la cores waited_l=0
+  note_phase queued
+  while :; do
+    read -r la cores < <("${SSH[@]}" "root@$SIP" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc)' 2>/dev/null)
+    [[ -n "${cores:-}" ]] || break
+    awk -v l="$la" -v c="$cores" 'BEGIN{exit !(l+0 >= c+0)}' || break
+    (( waited_l >= LOAD_WAIT_S )) && { log "load $la on $cores cores after ${LOAD_WAIT_S}s wait; starting anyway"; break; }
+    (( waited_l == 0 )) && log "server busy (load $la on $cores cores); waiting"
+    sleep 20; waited_l=$((waited_l + 20))
+  done
+  WAIT_S=$waited_l
+
+  local RSH W="/work/$NAME"; RSH="ssh $(ssh_opts "$SID")"
+  "${SSH[@]}" "root@$SIP" "mkdir -p $W" || { log "mkdir $W failed"; RC=5; return 5; }
+  if [[ -n "$dir" ]]; then
+    note_phase upload
+    upload_filters "$dir"
+    rsync -az "${includes[@]}" "${excludes[@]}" "${UPLOAD_EXTRA[@]}" -e "$RSH" "${dir%/}/" "root@$SIP:$W/" || { log "upload failed"; RC=5; return 5; }
+    log "uploaded $dir to $W"
+  fi
+
+  local pre=""
+  if (( ${#secrets[@]} )); then
+    # NAME <base64 of value> lines, written by printf (a builtin: no argv, no temp file) into ssh's stdin
+    local sf="/dev/shm/burst-secrets/$NAME"
+    { for sn in "${secrets[@]}"; do printf '%s %s\n' "$sn" "$(printenv "$sn" | head -c -1 | base64 -w0)"; done; } \
+      | "${SSH[@]}" "root@$SIP" "umask 077; mkdir -p /dev/shm/burst-secrets && cat >$sf" \
+      || { log "could not pass the secrets"; RC=5; return 5; }
+    pre="while read -r n v; do export \"\$n=\$(printf %s \"\$v\" | base64 -d)\"; done <$sf; rm -f $sf; "
+    log "passed ${#secrets[@]} secret(s) to the command: ${secrets[*]}"
+  fi
+  local runas=""
+  if (( as_user )); then
+    # Each job dir belongs to the user; /work stays root's, so jobs cannot see each other's names
+    # beyond a listing (0711).
+    "${SSH[@]}" "root@$SIP" "id -u burst >/dev/null 2>&1 || useradd -m -s /bin/bash burst; chmod 711 /work; chown -R burst: $W" \
+      || { log "could not prepare user burst"; RC=5; return 5; }
+    runas="runuser -u burst -- "
+  fi
+  note_phase running
+  "${SSH[@]}" "root@$SIP" "${pre}cd $W && ${runas}bash -lc $(printf '%q' "$CMD_STR")"
+  RC=$?
+  (( ${#secrets[@]} )) && "${SSH[@]}" "root@$SIP" "rm -f /dev/shm/burst-secrets/$NAME" 2>/dev/null
+  log "command exited $RC"
+
+  # Fetch back as data only: no device files, owners or groups from the server (-rltp, not -a), and
+  # --safe-links drops any symlink that points outside the fetched tree (a server is not trusted to
+  # write past --dir).
+  local dest="${dir:-.}"
+  (( ${#gets[@]} )) && note_phase fetch
+  for g in "${gets[@]}"; do
+    rsync -rltpz --safe-links --relative -e "$RSH" "root@$SIP:$W/./$g" "$dest/" || { log "fetch $g failed"; (( RC )) || RC=6; }
+  done
+  return "$RC"
+}
+
+# ── ls / rm / reap / cost ────────────────────────────────────────────────────
+cmd_ls() {
+  load_token; init_state
+  local body id; body="$(list_servers)" || die "server list failed: $body"
+  lock
+  while IFS=$'\t' read -r id rest; do
+    [[ -n "$id" ]] || continue
+    printf '%s\t%s\tjobs:%s\n' "$id" "$rest" "$(live_jobs "$id")"
+  done < <(jq -r '.servers[] | [.id, .name, .server_type.name, (.location.name // .datacenter.location.name),
+    .public_net.ipv4.ip, .status, .created] | @tsv' <<<"$body")
+  unlock
+}
+
+cmd_rm() {
+  provider_of_id "${1:-}" >/dev/null || die "burst rm <id> (an id from burst ls)"
+  load_token; init_state
+  local body; body="$(list_servers)" || die "server list failed: $body"
+  jq -e --arg i "$1" '.servers[] | select(.id==$i)' <<<"$body" >/dev/null \
+    || die "server $1 is not a burst server of $OWNER"
+  lock
+  if [[ -f "$STATE/pool/$1" ]]; then
+    local id ip type loc price created keep; read -r id ip type loc price created keep _ <"$STATE/pool/$1"
+    forget_server "$id" "$created" "$type" "$loc" "$price"; local rc=$?
+  else
+    delete_server "$1"; local rc=$?
+  fi
+  unlock; return "$rc"
+}
+
+cmd_reap() {
+  local dry=0; [[ "${1:-}" == --dry-run ]] && dry=1
+  load_token; init_state
+  local body; body="$(list_servers)" || die "server list failed: $body"
+  lock
+  local f id ip type loc price created keep live age alerts=() failed=()
+  # pool files for servers the API no longer lists
+  for f in "$STATE"/pool/*; do
+    [[ -f "$f" ]] || continue
+    read -r id ip type loc price created keep _ <"$f"
+    can_judge "$id" "$body" || continue          # provider list failed: keep the record
+    jq -e --arg i "$id" '.servers[] | select(.id==$i)' <<<"$body" >/dev/null || { (( dry )) || rm -f "$f"; }
+  done
+  mkdir -p "$STATE/unknown"
+  while IFS=$'\t' read -r id name ctime stype sloc sprice; do
+    [[ -n "$id" ]] || continue
+    if [[ -f "$STATE/pool/$id" ]]; then
+      read -r id ip type loc price created keep _ <"$STATE/pool/$id"
+      live="$(live_jobs "$id")"; age="$(age_min "$created")"
+      if (( age >= MAX_MIN )); then
+        (( dry )) && { echo "would delete $id (${age} min, over cap, $live job(s))"; continue; }
+        if forget_server "$id" "$created" "$type" "$loc" "$price"; then
+          alerts+=("$id over the ${MAX_MIN} min cap with $live job(s) still running")
+        else failed+=("$id"); fi
+      elif (( live == 0 && ! keep )) && idle_due "$created" "$id"; then
+        (( dry )) && { echo "would delete $id (idle, minute $(( age % 60 )) of its hour)"; continue; }
+        forget_server "$id" "$created" "$type" "$loc" "$price" || failed+=("$id")
+      fi
+    else
+      # labelled but unknown here: a run lost its record (or the state dir was wiped). Deleted only
+      # when no local job points at it and it was already unknown on the previous round.
+      created="$(date -d "$ctime" +%s)"
+      if (( $(live_jobs "$id") > 0 )); then
+        log "server $id has no pool record but a running job uses it; recreating the record"
+        (( dry )) || echo "$id $(jq -r --arg i "$id" '.servers[] | select(.id==$i) | .public_net.ipv4.ip' <<<"$body") $stype $sloc $sprice $created 0 h" >"$STATE/pool/$id"
+        continue
+      fi
+      if [[ ! -e "$STATE/unknown/$id" ]]; then
+        (( dry )) && { echo "would mark $id $name unknown (deleted next round if still unknown)"; continue; }
+        touch "$STATE/unknown/$id"; log "server $id $name has no local record; deleting it next round if still unknown"
+        continue
+      fi
+      (( dry )) && { echo "would delete $id $name (no local record, two rounds)"; continue; }
+      if forget_server "$id" "$created" "$stype" "$sloc" "$sprice"; then
+        alerts+=("$id $name had no local record"); rm -f "$STATE/unknown/$id"
+      else failed+=("$id"); fi
+    fi
+  done < <(jq -r '.servers[] | (.location.name // .datacenter.location.name) as $l
+      | [.id, .name, .created, .server_type.name, $l,
+         ([.server_type.prices[]? | select(.location==$l) | .price_hourly.net][0] // "0")] | @tsv' <<<"$body")
+  # Marks of servers that got a record again, or that the (answering) list no longer has, go.
+  for f in "$STATE"/unknown/*; do
+    [[ -f "$f" ]] || continue
+    id="${f##*/}"
+    if [[ -f "$STATE/pool/$id" ]] || { can_judge "$id" "$body" && ! jq -e --arg i "$id" '.servers[] | select(.id==$i)' <<<"$body" >/dev/null; }; then
+      (( dry )) || rm -f "$f"
+    fi
+  done
+  unlock
+  if (( ${#alerts[@]} + ${#failed[@]} )); then
+    notify "burst: servers reaped" \
+      "Deleted: ${alerts[*]:-none}. Delete failed: ${failed[*]:-none}. Check journalctl -t burst and burst ls."
+  fi
+  (( ${#failed[@]} == 0 ))
+}
+
+cmd_warm() {  # local state only (no API call): warm servers and their jobs; exit 1 when none
+  init_state; lock
+  local f id ip type loc price created keep found=1
+  for f in "$STATE"/pool/*; do
+    [[ -f "$f" ]] || continue
+    read -r id ip type loc price created keep _ <"$f"
+    (( $(age_min "$created") < MAX_MIN - 60 )) || continue
+    printf '%s\t%s\t%s\tjobs:%s\tminute:%s\n' "$id" "$type" "$loc" "$(live_jobs "$id")" "$(( $(age_min "$created") % 60 ))"
+    found=0
+  done
+  unlock
+  return "$found"
+}
+
+cmd_avail() {  # per provider: types with capacity now and their prices (where the provider prices by location, per location)
+  load_token
+  local p
+  for p in "${PROVIDERS[@]}"; do
+    if "${p}_enabled"; then "${p}_avail"; else echo "($("${p}_name"): no $("${p}_tokens"))"; fi
+  done
+}
+
+# month_spend -> this month's spend in USD: ledger rows (deleted servers) plus running servers so far
+# (DigitalOcean: seconds up, 60 s minimum; Hetzner: started hours). Euros count at EUR_USD.
+month_spend() {
+  local month now f id ip type loc price created pool=0
+  month="$(date -u +%Y-%m)"; now="$(date +%s)"
+  for f in "$STATE"/pool/*; do
+    [[ -f "$f" ]] || continue
+    read -r id ip type loc price created _ <"$f"
+    [[ "$(date -u -d "@$created" +%Y-%m)" == "$month" ]] || continue
+    pool="$(awk -v a="$pool" -v s=$(( now - created )) -v p="$price" -v d="$(per_second "$id" && echo 1 || echo 0)" -v r="$( [[ "$(currency_of "$id")" == USD ]] && echo 1 || echo "$EUR_USD")" \
+      'BEGIN{ if (d) { if (s < 60) s = 60; c = s/3600*p } else { h = int((s+3599)/3600); if (h < 1) h = 1; c = h*p*r }; printf "%.4f", a + c }')"
+  done
+  awk -F'\t' -v m="$month" -v r="$EUR_USD" -v p="$pool" 'index($1, m)==1 { if ($9 == "USD") t += $8; else t += $8*r }
+    END { printf "%.4f", t + p }' "$STATE/ledger.tsv" 2>/dev/null || printf '%.4f' "$pool"
+}
+
+# budget_gate — with BURST_MAX_MONTH_USD set: 1 when this month's spend has reached it (no new server);
+# at 80% notify once a month. Call with the lock held.
+budget_gate() {
+  [[ -n "$MAX_MONTH" ]] || return 0
+  local spent mark; spent="$(month_spend)"; mark="$STATE/budget-warned-$(date -u +%Y-%m)"
+  if awk -v s="$spent" -v m="$MAX_MONTH" 'BEGIN{exit !(s+0 >= m+0)}'; then
+    log "monthly budget reached: \$$spent of \$$MAX_MONTH (BURST_MAX_MONTH_USD); not creating a server"
+    return 1
+  fi
+  if [[ ! -f "$mark" ]] && awk -v s="$spent" -v m="$MAX_MONTH" 'BEGIN{exit !(s+0 >= 0.8*m)}'; then
+    touch "$mark"
+    notify "burst: 80% of the monthly budget" "This month: \$$spent of \$$MAX_MONTH (BURST_MAX_MONTH_USD). At 100% burst creates no new server."
+  fi
+  return 0
+}
+
+cmd_cost() {
+  local month="${1:-$(date -u +%Y-%m)}" jobs=0
+  [[ -f "$STATE/jobs.tsv" ]] && jobs="$(awk -F'\t' -v m="$month" 'index($1, m)==1' "$STATE/jobs.tsv" | wc -l)"
+  [[ -f "$STATE/ledger.tsv" ]] || { echo "$month: 0 server(s), $jobs job(s)"; return 0; }
+  # column 9 is the currency (USD for DigitalOcean); rows from before it existed are Hetzner, EUR
+  awk -F'\t' -v m="$month" -v j="$jobs" 'index($1, m)==1 {n++; h+=$7; if ($9 == "USD") u+=$8; else c+=$8}
+    END {printf "%s: %d server(s), %d job(s), %.1f billed h, €%.2f + $%.2f net\n", m, n, j, h, c, u}' "$STATE/ledger.tsv"
+  [[ -n "$MAX_MONTH" && "$month" == "$(date -u +%Y-%m)" ]] && printf 'budget: $%.2f of $%s this month (running servers included, € at %s)\n' "$(month_spend)" "$MAX_MONTH" "$EUR_USD"
+  return 0
+}
+
+# install-reaper — run `burst reap` every 5 min: a systemd user timer where systemd --user works,
+# else the cron line to add. Without a reaper, servers are deleted only by the step that used them.
+# cmd_doctor — read-only checks of everything a first run needs; "ok", "WARN" or "FAIL" per line.
+cmd_doctor() {
+  local fails=0 warns=0 t body n
+  d_ok()   { echo "ok    $*"; }
+  d_warn() { echo "WARN  $*"; warns=$((warns + 1)); }
+  d_fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
+  local missing=""
+  for t in curl jq rsync ssh ssh-keygen flock setsid sha256sum awk; do command -v "$t" >/dev/null || missing+=" $t"; done
+  [[ -z "$missing" ]] && d_ok "tools: curl jq rsync ssh ssh-keygen flock setsid sha256sum" || d_fail "tools missing:$missing"
+  if [[ -e "$ENV_FILE" && "$ENV_FILE" != /dev/null ]]; then
+    local mode; mode="$(stat -c %a "$ENV_FILE" 2>/dev/null)"
+    [[ "$mode" =~ ^[4-7]00$ ]] && d_ok "config $ENV_FILE (mode $mode)" || d_warn "config $ENV_FILE is mode $mode; make it 600 (chmod 600), it holds tokens"
+  fi
+  if ! ( load_token ) >/dev/null 2>&1; then
+    d_fail "no provider token or a bad BURST_OWNER ($(provider_tokens)in the environment or $ENV_FILE)"
+    echo "$fails FAIL, $warns WARN"; return 1
+  fi
+  load_token 2>/dev/null
+  d_ok "label: burst-$OWNER (servers, firewall, key)"
+  local p
+  for p in "${PROVIDERS[@]}"; do
+    if "${p}_enabled"; then "${p}_doctor"; else d_ok "$("${p}_name"): no $("${p}_tokens") (skipped)"; fi
+  done
+  if src_ip >/dev/null 2>&1; then
+    d_ok "firewall source: $(src_ip) (SSH to burst servers is let in from this IPv4 only)"
+    [[ "$(src_ip)" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.) ]] && d_fail "BURST_SRC_IP $(src_ip) is a private address; servers could never be reached"
+  else d_fail "no public IPv4 for the firewall (set BURST_SRC_IP, or check $IP_URL)"; fi
+  if [[ ! -r "$CLOUD_INIT" ]]; then d_fail "cloud-init template $CLOUD_INIT missing"
+  elif LC_ALL=C grep -q '[^[:print:][:space:]]' "$CLOUD_INIT"; then d_fail "cloud-init template $CLOUD_INIT has non-ASCII characters (DigitalOcean then skips all of it)"
+  elif grep -qE '^(ssh_keys|ssh_genkeytypes|ssh_deletekeys):' "$CLOUD_INIT"; then d_fail "cloud-init template sets ssh_keys itself; burst adds those (host-key pinning)"
+  else d_ok "cloud-init template $CLOUD_INIT"; fi
+  if [[ -d "$STATE" ]]; then
+    [[ "$(stat -c %a "$STATE")" == 700 ]] && d_ok "state $STATE (mode 700)" || d_warn "state $STATE is not mode 700 (it holds the ssh key)"
+  else d_ok "state $STATE (created on the first run)"; fi
+  local reaper=""
+  if command -v systemctl >/dev/null; then
+    systemctl --user is-active -q burst-reap.timer 2>/dev/null && reaper="systemd user timer"
+    [[ -z "$reaper" ]] && systemctl is-active -q burst-reap.timer 2>/dev/null && reaper="systemd timer"
+  fi
+  [[ -z "$reaper" ]] && crontab -l 2>/dev/null | grep -q 'burst.* reap' && reaper="cron"
+  if [[ -n "$reaper" ]]; then
+    d_ok "reaper: $reaper"
+    if [[ "$reaper" == "systemd user timer" ]] && command -v loginctl >/dev/null \
+        && [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]]; then
+      d_warn "reaper is a user timer without linger: it stops when you log out (loginctl enable-linger $(id -un))"
+    fi
+  else d_fail "no reaper: idle servers are only deleted while 'burst reap' runs every 5 min (burst install-reaper)"; fi
+  [[ -n "$MAX_MONTH" ]] && d_ok "monthly budget \$$MAX_MONTH" || d_ok "monthly budget: none (BURST_MAX_MONTH_USD)"
+  if body="$(list_servers 2>/dev/null)"; then
+    n="$(jq '.servers | length' <<<"$body")"; d_ok "$n burst server(s) up now under this label"
+  fi
+  echo "$fails FAIL, $warns WARN"
+  (( fails == 0 ))
+}
+
+# cmd_retire_label OLD — remove what an old label left at the providers (firewall burst-OLD, its ssh
+# key name, DigitalOcean's tag), once no server carries it. Run it after changing BURST_OWNER.
+cmd_retire_label() {
+  local old="${1:-}" cur_owner p body n
+  [[ "$old" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || die "burst retire-label OLD (the label you used before)"
+  load_token
+  [[ "$old" != "$OWNER" ]] || die "$old is the label in use; set BURST_OWNER to the new one first"
+  cur_owner="$OWNER"; OWNER="$old"
+  body="$(list_servers)" || { OWNER="$cur_owner"; die "server list failed: $body"; }
+  OWNER="$cur_owner"
+  [[ "$(jq '[.ok[] | select(. == false)] | length' <<<"$body")" == 0 ]] || die "a provider's list did not answer; not retiring $old"
+  n="$(jq '.servers | length' <<<"$body")"
+  (( n == 0 )) || die "$n server(s) still carry label $old ($(jq -r '[.servers[].id] | join(", ")' <<<"$body")); delete them first (BURST_OWNER=$old burst rm <id>)"
+  for p in "${PROVIDERS[@]}"; do
+    "${p}_enabled" || continue
+    "${p}_retire_label" "$old" || die "$("${p}_name"): could not retire $old"
+  done
+  log "label $old retired; this machine uses $OWNER"
+}
+
+cmd_install_reaper() {
+  local self env_lines="" v
+  self="$(readlink -f "$0")"
+  # BURST_OWNER above all: a reaper under another label never sees (never deletes) these servers
+  for v in BURST_CONFIG_DIR BURST_ENV_FILE BURST_STATE_DIR BURST_CLOUD_INIT BURST_NOTIFY BURST_WEBHOOK BURST_OWNER BURST_MAX_MONTH_USD; do
+    [[ -n "${!v:-}" ]] && env_lines+="Environment=$v=${!v}"$'\n'
+  done
+  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    local d="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$d"
+    printf '[Unit]\nDescription=burst: delete idle, over-cap or unknown burst servers\n\n[Service]\nType=oneshot\n%sExecStart=%s reap\n' \
+      "$env_lines" "$self" >"$d/burst-reap.service"
+    printf '[Unit]\nDescription=Run burst reap every 5 min\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=5min\nAccuracySec=30s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
+      >"$d/burst-reap.timer"
+    systemctl --user daemon-reload && systemctl --user enable --now burst-reap.timer \
+      || die "could not enable the user timer; add the cron line instead: */5 * * * * $self reap"
+    echo "burst-reap.timer enabled (systemd --user, every 5 min): $d/burst-reap.{service,timer}"
+    echo "On a server without a login session, also run: loginctl enable-linger $(id -un)"
+  else
+    echo "No systemd user session here. Add this line with crontab -e:"
+    echo "*/5 * * * * $self reap >/dev/null 2>&1"
+  fi
+}
+
+# report [YYYY-MM] — the month's steps from steps.jsonl: when, where, why, this machine's CPU at the
+# decision, the burst server's CPU during the step (from samples/), time and cost; totals on top.
+cmd_report() {
+  local month="${1:-$(date -u +%Y-%m)}" f="$STATE/steps.jsonl"
+  [[ "$month" =~ ^[0-9]{4}-[0-9]{2}$ ]] || die "burst report [YYYY-MM]"
+  [[ -f "$f" ]] || { echo "$month: no steps recorded yet"; return 0; }
+  cmd_cost "$month"
+  jq -r --arg m "$month" 'select((.start // "") | startswith($m)) | select(.prewarm | not)
+    | (.reason // "") as $r
+    | [($r | startswith("new server")), (.wait_s // 0)] | @tsv' "$f" \
+    | awk -F'\t' '{n++; if ($1 == "true") nw++; w += $2} END {
+        if (n) printf "%d step(s): %d%% started a new server, average wait %ds\n\n", n, 100*nw/n, w/n }'
+  local t0 t1 sid line during
+  while IFS=$'\t' read -r t0 t1 sid line why; do
+    during="–"
+    if [[ -f "$STATE/samples/$sid.tsv" && "$t0" != null && "$t1" != null ]]; then
+      during="$(awk -v a="$t0" -v b="$t1" '$1 >= a && $1 < b {s += $2; n++} END {if (n) printf "%d%%", s/n; else print "–"}' "$STATE/samples/$sid.tsv")"
+    fi
+    printf '%s\n    ↳ %s · cpu during %s\n' "$line" "$why" "$during"
+  done < <(jq -sr --arg m "$month" 'map(select((.start // "") | startswith($m))) | sort_by(.start) | .[]
+      | [(.t0 // "null"), (.t1 // "null"), .server,
+         "\(.start[0:16] | sub("T"; " ")) UTC · \(.provider // "?") \(.type // "?") \(.region // "?") · \(.secs // 0)s · "
+         + (if .cost == null then "in a paid hour" elif .currency == "USD" then "$\(.cost)" else "€\(.cost)" end)
+         + (if (.exit // 0) != 0 then " · exit \(.exit)" else "" end)
+         + (if .prewarm then " · prewarm" else "" end)
+         + " · \(.cmd // .step // "" | .[0:50])"
+         , (if (.reason // "") == "" then "(no reason recorded)" else .reason end)
+           + (if .local_busy != null then " · this machine \(.local_busy)% busy" else "" end)] | @tsv' "$f")
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@"; exit $? ;;
+  prewarm) shift; PREWARM=1; HOLD_MIN=15; cmd_run "$@"; exit $? ;;
+  ls) cmd_ls ;;
+  rm) shift; cmd_rm "$@" ;;
+  reap) shift; cmd_reap "$@" ;;
+  avail) cmd_avail ;;
+  warm) cmd_warm ;;
+  cost) shift; cmd_cost "$@" ;;
+  report) shift; load_token >/dev/null 2>&1 || true; cmd_report "$@" ;;
+  install-reaper) cmd_install_reaper ;;
+  doctor) cmd_doctor ;;
+  retire-label) shift; cmd_retire_label "$@" ;;
+  --version|version) echo "burst $BURST_VERSION" ;;
+  *) sed -n '2,/^# run options:/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+esac

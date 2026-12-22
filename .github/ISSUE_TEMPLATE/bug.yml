@@ -1,0 +1,34 @@
+name: Bug
+description: burst did something wrong (a step failed, a server was not deleted, a wrong cost)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Security problem? Do not file it here: use the Security tab (see SECURITY.md)."
+  - type: input
+    id: version
+    attributes:
+      label: burst --version
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider
+      options: [DigitalOcean, Hetzner, both, none (fails before a server)]
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: burst doctor
+      description: The output of `burst doctor` (it prints no tokens).
+      render: text
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran, what happened, what you expected
+      description: The burst command and its stderr. Remove IPs or names you do not want public.
+      render: text
+    validations:
+      required: true

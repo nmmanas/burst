@@ -1,0 +1,5 @@
+# never commit real state or config
+state/
+*.tsv
+steps.jsonl
+burst_key*

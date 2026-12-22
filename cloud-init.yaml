@@ -1,0 +1,61 @@
+#cloud-config
+# cloud-init.yaml - how every burst server is built. burst passes it as user_data on create, on
+# Hetzner and DigitalOcean alike. The provider firewall (burst ensure_*_fw) is the outer layer: SSH
+# from your public IPv4 only. This is the inner one: key-only SSH, nothing else listening, no
+# background apt, the CPU sampler running from boot. burst checks it applied (HARDEN_CHECK) before
+# using a server. Keep this file ASCII only: DigitalOcean's cloud-init skipped all of it over one
+# non-ASCII character in a comment (the tests check). Your own copy may live at
+# ~/.config/burst/cloud-init.yaml (BURST_CLOUD_INIT).
+
+ssh_pwauth: false
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-burst.conf
+    permissions: '0644'
+    content: |
+      # burst servers: key-only root login (from burst cloud-init.yaml)
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
+      MaxAuthTries 3
+      LoginGraceTime 20
+      X11Forwarding no
+      AllowAgentForwarding no
+      AllowTcpForwarding no
+      PermitTunnel no
+  - path: /usr/local/bin/burst-sampler
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      # Every 5 s: "epoch cpu-busy% mem-used%" -> /var/lib/burst/samples.tsv (the Burst tab's curves)
+      out=/var/lib/burst/samples.tsv
+      set -- $(head -1 /proc/stat); pt=$(($2+$3+$4+$5+$6+$7+$8+$9)); pi=$(($5+$6))
+      while sleep 5; do
+        set -- $(head -1 /proc/stat); t=$(($2+$3+$4+$5+$6+$7+$8+$9)); i=$(($5+$6))
+        dt=$((t-pt)); [ "$dt" -gt 0 ] || dt=1
+        m=$(awk '/^MemTotal/{a=$2} /^MemAvailable/{b=$2} END{printf "%d", 100*(a-b)/a}' /proc/meminfo)
+        echo "$(date +%s) $((100*(dt-(i-pi))/dt)) $m" >>"$out"
+        pt=$t; pi=$i
+      done
+  - path: /etc/systemd/system/burst-sampler.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=burst CPU/memory sampler
+      [Service]
+      ExecStart=/usr/local/bin/burst-sampler
+      Restart=always
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [mkdir, -p, /work, /var/lib/burst]
+  - [systemctl, reload, ssh]
+  # A server lives minutes to hours: background apt only fights our setup for the dpkg lock.
+  - [systemctl, disable, --now, apt-daily.timer, apt-daily-upgrade.timer, unattended-upgrades.service]
+  # Nothing but sshd should listen (DigitalOcean's agent, rpcbind and the like are stopped if present).
+  - [sh, -c, 'for u in droplet-agent rpcbind.socket rpcbind; do systemctl disable --now "$u" 2>/dev/null || true; done']
+  - [systemctl, enable, --now, burst-sampler.service]
+  - [touch, /var/lib/burst/sampler, /var/lib/burst/hardened]
