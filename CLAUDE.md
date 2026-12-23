@@ -5,7 +5,7 @@ Test:  `bash test/test-burst.sh` — stubbed curl/ssh/rsync/systemctl; creates n
 Lint:  `shellcheck -S warning burst providers/*.sh test/test-burst.sh` (CI job `shellcheck`; not installed on every box)
 Release: bump `BURST_VERSION` + `CHANGELOG.md`, push tag `v<version>` → `release.yml` (tests, tag check, assets + SHA256SUMS)
 CI:    `.github/workflows/test.yml` runs the tests on push and pull requests (bash only, seconds; no deploys, no artifacts)
-Files: `burst` (the whole tool, bash) · `cloud-init.yaml` (server template, ASCII only) · `docs/agents.md`
+Files: `burst` (the whole tool, bash) · `providers/*.sh` + `providers/README.md` (cloud plugins, contract) · `cloud-init.yaml` (server template, ASCII only) · `docs/agents.md`
 
 ## Shape of the code (top to bottom in `burst`)
 1. Header: commands, options, every setting (environment or `$BURST_CONFIG_DIR/env`, read as KEY=value, never sourced).
@@ -33,7 +33,7 @@ Files: `burst` (the whole tool, bash) · `cloud-init.yaml` (server template, ASC
    `warm`, `avail`, `cost`, `report`, `install-reaper`.
 
 ## Rules (each one came from a real failure)
-- **A list that failed is "unknown", never "empty".** Callers honour `hz_ok`/`do_ok`; nothing is deleted on one sighting.
+- **A list that failed is "unknown", never "empty".** Callers honour `.ok.<provider>` (`can_judge`); nothing is deleted on one sighting.
 - **cloud-init.yaml is ASCII only** — DigitalOcean's cloud-init skipped the whole file over one em dash. The tests check.
 - **No firewall, no server; no hardening, no use.** Never relax either to make a test or a run pass.
 - **Prices are per location** — never show or compare a type's minimum across locations.
