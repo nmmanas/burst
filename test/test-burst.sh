@@ -113,7 +113,15 @@ cat >"$T/stub/sleep" <<'SH'
 #!/usr/bin/env bash
 exit 0
 SH
+cat >"$T/stub/logger" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
 chmod +x "$T/stub/"*
+# Tripwire: stands in front of the real logger for the whole suite, behind the stub dir. A call that
+# misses the stub is noted here (and fails the last check) instead of reaching the system journal.
+mkdir -p "$T/real"; printf '#!/usr/bin/env bash\necho "$*" >>"%s/real-logger"\n' "$T" >"$T/real/logger"
+chmod +x "$T/real/logger"; export PATH="$T/real:$PATH"
 
 S="$T/state"
 reset() { rm -f "$T/fix/secret.stdin" "$T/fix/run.cmd" "$T/fix/sshargs" "$T/fix/calls" "$T/fix/servers.json" "$T/fix/keys.json" "$T/fix/droplets.json" "$T/fix/hzfw.json" "$T/fix/dofw.json"; rm -rf "$S"; touch "$T/fix/calls"; }
@@ -842,6 +850,9 @@ reset; B BURST_SAMPLE_EVERY=1 "$BURST" run --name live2 -- 'make'; rc=$?
 check "live: with BURST_SAMPLE_EVERY the samples are copied during the step too, not only at the end" '[[ $rc == 0 && $(grep -c "^rsync .*samples.tsv" "$T/fix/calls") -ge 2 ]]'
 reset; B "$BURST" run --name live3 -- 'make'
 check "live: BURST_SAMPLE_EVERY=0 → samples copied once, at the end" '[[ $(grep -c "^rsync .*samples.tsv" "$T/fix/calls") == 1 ]]'
+
+# must stay last: covers every burst call above
+check "journal: no burst log line of this run got past the logger stub" '[[ ! -s "$T/real-logger" ]] || { sed "s/^/  real logger: /" "$T/real-logger" | head -5; false; }'
 
 echo "$pass passed, $fail failed (with prewarm/record)"
 (( fail == 0 ))

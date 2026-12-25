@@ -11,7 +11,7 @@ The rules about the tool's own behaviour (lists, hardening, secrets) are in `CLA
    change**, its "Rules" and `Files:` parts included.
    Check: `git grep -nF '<old name>'` finds nothing outside `CHANGELOG.md`.
 3. **A test run writes nothing to the real system journal.** `log` in `burst` calls `logger -t burst`,
-   so `test/test-burst.sh` must stub `logger` as it stubs `curl` and `ssh`; stub errors under the real
+   so `test/test-burst.sh` stubs `logger` as it stubs `curl` and `ssh`; stub errors under the real
    tag look like production failures in a log review.
-   Check: `journalctl -t burst` gains no stub lines during a test run. (Not met yet: the suite has
-   no `logger` stub. Until it does, put a no-op `logger` first in `PATH` when you run it.)
+   Check: the suite's last test ("journal: ...") passes, and `journalctl -t burst` gains no stub lines
+   during a run.
