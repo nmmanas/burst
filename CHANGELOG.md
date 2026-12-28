@@ -4,6 +4,9 @@ Versions follow [semver](https://semver.org); while burst is 0.x a minor version
 behaviour. Each release is the git tag `v<version>`; its assets are `burst-<version>.tar.gz` (burst, cloud-init.yaml, providers/) and
 `SHA256SUMS`.
 
+## Unreleased
+- `burst --help` exits 0 (it exited 2, so agents read the usage as a failed call).
+
 ## 0.1.0 (2026-12-22)
 First public version. Since the private dogfood build (2026-11-30):
 

@@ -733,6 +733,7 @@ v="$(sed -n 's/^BURST_VERSION=\([^ ]*\).*/\1/p' "$BURST")"
 check "version: burst --version prints BURST_VERSION" '[[ "$("$BURST" --version)" == "burst $v" ]]'
 check "version: CHANGELOG.md has a section for it" 'grep -q "^## $v\( \|$\)" "$HERE/../CHANGELOG.md"'
 "$BURST" >"$T/usage" 2>&1
+check "usage: --help prints it on stdout and exits 0; an unknown command exits 2" '"$BURST" --help 2>/dev/null | cmp -s - "$T/usage" && ! "$BURST" nosuch >/dev/null 2>&1'
 check "usage: lists every command up to report and --version" 'grep -q "burst report" "$T/usage" && grep -q "burst --version" "$T/usage" && ! grep -q "run options" "$T/usage"'
 
 # --secret NAME: value over ssh stdin into /dev/shm, read and deleted before the command
