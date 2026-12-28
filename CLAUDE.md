@@ -50,3 +50,5 @@ Files: `burst` (the whole tool, bash) · `providers/*.sh` + `providers/README.md
 - **Every setting the reaper needs to find the servers (`BURST_OWNER`) goes into the reaper unit**:
   a reaper under another label silently deletes nothing.
 - **A comment line must not start with `# shellcheck`**: shellcheck parses it as a directive.
+
+More checkable rules (callers and `--type`, renames, test logging): `CONVENTIONS.md`.

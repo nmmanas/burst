@@ -1056,6 +1056,8 @@ cmd_report() {
            + (if .local_busy != null then " · this machine \(.local_busy)% busy" else "" end)] | @tsv' "$f")
 }
 
+usage() { sed -n '2,/^# run options:/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
 case "${1:-}" in
   run) shift; cmd_run "$@"; exit $? ;;
   prewarm) shift; PREWARM=1; HOLD_MIN=15; cmd_run "$@"; exit $? ;;
@@ -1070,5 +1072,6 @@ case "${1:-}" in
   doctor) cmd_doctor ;;
   retire-label) shift; cmd_retire_label "$@" ;;
   --version|version) echo "burst $BURST_VERSION" ;;
-  *) sed -n '2,/^# run options:/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
 esac
